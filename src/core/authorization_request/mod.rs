@@ -4,7 +4,7 @@ use anyhow::anyhow;
 use http::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
-use url::form_urlencoded::byte_serialize;
+use url::form_urlencoded;
 use url::Url;
 
 use crate::wallet::Wallet;
@@ -75,6 +75,12 @@ pub enum FetchedAuthorizationRequest {
     UnverifiedJwt(String),
     #[serde(untagged)]
     Plain(AuthorizationRequestObject),
+}
+
+/// A fetched Request Object JWT and the `wallet_nonce` sent with it, if any (§5.10).
+struct RetrievedRequestJwt {
+    jwt: String,
+    sent_wallet_nonce: Option<WalletNonce>,
 }
 
 /// A RequestObject, passed by value or by reference.
@@ -557,10 +563,10 @@ impl SignedAuthorizationRequest {
     where
         W: Wallet,
     {
-        let jwt = self.retrieve_unverified_jwt(wallet).await?;
+        let fetched = self.retrieve_unverified_jwt(wallet).await?;
 
         let aro: AuthorizationRequestObject =
-            ssi::claims::jwt::decode_unverified::<UntypedObject>(&jwt)
+            ssi::claims::jwt::decode_unverified::<UntypedObject>(&fetched.jwt)
                 .map_err(|e| {
                     Error::internal(anyhow!(
                         "unable to decode Authorization Request Object JWT: {e}"
@@ -568,7 +574,8 @@ impl SignedAuthorizationRequest {
                 })?
                 .try_into()?;
 
-        self.validate_nonce(wallet, &aro).await?;
+        self.validate_nonce(wallet, &aro, fetched.sent_wallet_nonce.as_ref())
+            .await?;
 
         Ok((aro.return_uri().cloned(), aro.response_mode().to_owned()))
     }
@@ -584,11 +591,12 @@ impl SignedAuthorizationRequest {
     where
         W: Wallet + ?Sized,
     {
-        let unverified_jwt = self.retrieve_unverified_jwt(wallet).await?;
-        let fetched_auth_req = FetchedAuthorizationRequest::UnverifiedJwt(unverified_jwt);
+        let fetched = self.retrieve_unverified_jwt(wallet).await?;
+        let fetched_auth_req = FetchedAuthorizationRequest::UnverifiedJwt(fetched.jwt);
 
         let aro = verify_request(wallet, fetched_auth_req).await?;
-        self.validate_nonce(wallet, &aro).await?;
+        self.validate_nonce(wallet, &aro, fetched.sent_wallet_nonce.as_ref())
+            .await?;
         let state = aro.state();
         if self.client_id.as_str() != aro.client_id().get_full_id().as_str() {
             return Err(Error::protocol_invalid_req(
@@ -604,12 +612,15 @@ impl SignedAuthorizationRequest {
         Ok(aro)
     }
 
-    async fn retrieve_unverified_jwt<W>(&self, wallet: &W) -> Result<String, Error>
+    async fn retrieve_unverified_jwt<W>(&self, wallet: &W) -> Result<RetrievedRequestJwt, Error>
     where
         W: Wallet + ?Sized,
     {
         match &self.request_indirection {
-            RequestIndirection::ByValue(jwt) => Ok(jwt.to_owned()),
+            RequestIndirection::ByValue(jwt) => Ok(RetrievedRequestJwt {
+                jwt: jwt.to_owned(),
+                sent_wallet_nonce: None,
+            }),
             RequestIndirection::ByReference(request_reference) => {
                 self.get_by_reference(wallet, request_reference).await
             }
@@ -620,7 +631,7 @@ impl SignedAuthorizationRequest {
         &self,
         wallet: &W,
         request_reference: &RequestReference,
-    ) -> Result<String, Error>
+    ) -> Result<RetrievedRequestJwt, Error>
     where
         W: Wallet + ?Sized,
     {
@@ -628,25 +639,31 @@ impl SignedAuthorizationRequest {
             .request_uri_method
             .clone()
             .unwrap_or(HttpMethodForAuth::GET);
-        let resp = match method {
-            HttpMethodForAuth::GET => wallet
-                .http_client()
-                .execute(create_get_request(
-                    &request_reference.request_uri,
-                    MIME_TYPE_OAUTH_REQ_JWT,
-                )?)
-                .await
-                .map_err(|e| Error::Internal(anyhow!(e)))?,
+        let (resp, sent_wallet_nonce) = match method {
+            HttpMethodForAuth::GET => {
+                let resp = wallet
+                    .http_client()
+                    .execute(create_get_request(
+                        &request_reference.request_uri,
+                        MIME_TYPE_OAUTH_REQ_JWT,
+                    )?)
+                    .await
+                    .map_err(|e| Error::Internal(anyhow!(e)))?;
+                (resp, None)
+            }
             HttpMethodForAuth::POST => {
-                let encoded_metadata: String = serde_json::to_string(&wallet.metadata())
-                    .map_err(|e| Error::Internal(e.into()))
-                    .map(|v| byte_serialize(v.as_bytes()).collect())?;
-                let mut body = format!("wallet_metadata={}", encoded_metadata);
-                if let Ok(Some(nonce)) = wallet.generate_nonce().await {
-                    body = format!("{}&wallet_nonce={}", body, nonce.0);
-                }
-                let body_as_bytes = body.as_bytes().to_vec();
-                wallet
+                let metadata = serde_json::to_string(&wallet.metadata())
+                    .map_err(|e| Error::Internal(e.into()))?;
+                let wallet_nonce = wallet.generate_nonce().await.ok().flatten();
+                let body_as_bytes = {
+                    let mut form = form_urlencoded::Serializer::new(String::new());
+                    form.append_pair("wallet_metadata", &metadata);
+                    if let Some(nonce) = &wallet_nonce {
+                        form.append_pair("wallet_nonce", &nonce.0);
+                    }
+                    form.finish().into_bytes()
+                };
+                let resp = wallet
                     .http_client()
                     .execute(create_post_request(
                         &request_reference.request_uri,
@@ -655,21 +672,43 @@ impl SignedAuthorizationRequest {
                         MIME_TYPE_OAUTH_REQ_JWT,
                     )?)
                     .await
-                    .map_err(|e| Error::Internal(anyhow!(e)))?
+                    .map_err(|e| Error::Internal(anyhow!(e)))?;
+                (resp, wallet_nonce)
             }
         };
-        Self::http_resp_to_unverified_jwt(resp)
+        Ok(RetrievedRequestJwt {
+            jwt: Self::http_resp_to_unverified_jwt(resp)?,
+            sent_wallet_nonce,
+        })
     }
 
     async fn validate_nonce<W>(
         &self,
         wallet: &W,
         aro: &AuthorizationRequestObject,
+        sent_wallet_nonce: Option<&WalletNonce>,
     ) -> Result<(), Error>
     where
         W: Wallet + ?Sized,
     {
         let wallet_nonce = aro.get::<WalletNonce>().transpose()?;
+        if let Some(sent) = sent_wallet_nonce {
+            match &wallet_nonce {
+                None => {
+                    return Err(Error::protocol(
+                        ErrorType::InvalidRequest,
+                        "Request Object is missing the wallet_nonce sent to the request_uri",
+                        None,
+                    ))
+                }
+                Some(received) if received.0 != sent.0 => return Err(Error::protocol(
+                    ErrorType::InvalidRequest,
+                    "Request Object wallet_nonce does not match the one sent to the request_uri",
+                    None,
+                )),
+                Some(_) => {}
+            }
+        }
         if let Some(nonce) = wallet_nonce {
             let valid = wallet.validate_nonce(&nonce).await?;
             if !valid {
@@ -940,5 +979,243 @@ mod tests {
               "iat": 1685693443
         }))
             .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod wallet_nonce_tests {
+    use std::sync::Mutex;
+
+    use anyhow::Result;
+    use async_trait::async_trait;
+    use http::{Method, Request, Response};
+    use serde_json::{json, Value as Json};
+    use url::form_urlencoded;
+
+    use super::{RequestIndirection, RequestReference, SignedAuthorizationRequest};
+    use crate::core::authorization_request::parameters::{HttpMethodForAuth, WalletNonce};
+    use crate::core::authorization_request::verification::RequestVerifier;
+    use crate::core::metadata::WalletMetadata;
+    use crate::core::util::http::AsyncHttpClient;
+    use crate::wallet::Wallet;
+
+    enum NonceClaim {
+        Echo,
+        Omit,
+        Fixed(&'static str),
+    }
+
+    struct ReceivedRequest {
+        method: Method,
+        form: Vec<(String, String)>,
+    }
+
+    struct TestServer {
+        nonce_claim: NonceClaim,
+        received: Mutex<Vec<ReceivedRequest>>,
+    }
+
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl AsyncHttpClient for TestServer {
+        async fn execute(&self, request: Request<Vec<u8>>) -> Result<Response<Vec<u8>>> {
+            let form: Vec<(String, String)> = form_urlencoded::parse(request.body())
+                .into_owned()
+                .collect();
+            let received_nonce = form
+                .iter()
+                .find(|(key, _)| key == "wallet_nonce")
+                .map(|(_, value)| value.clone());
+            self.received.lock().unwrap().push(ReceivedRequest {
+                method: request.method().clone(),
+                form,
+            });
+
+            let mut claims = request_object_claims();
+            match &self.nonce_claim {
+                NonceClaim::Echo => {
+                    if let Some(nonce) = received_nonce {
+                        claims["wallet_nonce"] = Json::String(nonce);
+                    }
+                }
+                NonceClaim::Omit => {}
+                NonceClaim::Fixed(nonce) => claims["wallet_nonce"] = json!(nonce),
+            }
+
+            let jwt = ssi::claims::jwt::encode_unsigned(&claims)?;
+            Ok(Response::builder().status(200).body(jwt.into_bytes())?)
+        }
+    }
+
+    struct TestWallet {
+        metadata: WalletMetadata,
+        server: TestServer,
+        nonce: Option<String>,
+    }
+
+    impl RequestVerifier for TestWallet {}
+
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl Wallet for TestWallet {
+        type HttpClient = TestServer;
+
+        fn metadata(&self) -> &WalletMetadata {
+            &self.metadata
+        }
+
+        fn http_client(&self) -> &Self::HttpClient {
+            &self.server
+        }
+
+        async fn generate_nonce(&self) -> Result<Option<WalletNonce>> {
+            Ok(self.nonce.clone().map(WalletNonce))
+        }
+
+        async fn validate_nonce(&self, _nonce: &WalletNonce) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    fn request_object_claims() -> Json {
+        json!({
+            "client_id": "redirect_uri:https://verifier.example.org/response",
+            "response_uri": "https://verifier.example.org/response",
+            "response_type": "vp_token",
+            "response_mode": "direct_post",
+            "nonce": "n-0S6_WzA2Mj",
+            "client_metadata": {
+                "client_name": "Example Verifier"
+            },
+            "dcql_query": {
+                "credentials": [
+                    {
+                        "id": "pid",
+                        "format": "dc+sd-jwt",
+                        "meta": {
+                            "vct_values": ["https://credentials.example.com/identity_credential"]
+                        },
+                        "claims": [{"path": ["given_name"]}]
+                    }
+                ]
+            }
+        })
+    }
+
+    fn wallet(nonce: Option<&str>, nonce_claim: NonceClaim) -> TestWallet {
+        TestWallet {
+            metadata: WalletMetadata::openid4vp_scheme_static(),
+            server: TestServer {
+                nonce_claim,
+                received: Mutex::new(Vec::new()),
+            },
+            nonce: nonce.map(str::to_owned),
+        }
+    }
+
+    fn request(method: Option<HttpMethodForAuth>) -> SignedAuthorizationRequest {
+        SignedAuthorizationRequest {
+            client_id: "redirect_uri:https://verifier.example.org/response".to_owned(),
+            request_indirection: RequestIndirection::ByReference(RequestReference {
+                request_uri: "https://verifier.example.org/request/1".parse().unwrap(),
+                request_uri_method: method,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn post_with_nonce_rejects_request_object_without_wallet_nonce() {
+        let wallet = wallet(Some("nonce-123"), NonceClaim::Omit);
+
+        let err = request(Some(HttpMethodForAuth::POST))
+            .resolve_response_uri_and_mode(&wallet)
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("missing the wallet_nonce"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_with_nonce_rejects_request_object_with_different_wallet_nonce() {
+        let wallet = wallet(Some("nonce-123"), NonceClaim::Fixed("nonce-456"));
+
+        let err = request(Some(HttpMethodForAuth::POST))
+            .resolve_response_uri_and_mode(&wallet)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("does not match"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn post_with_nonce_accepts_request_object_with_equal_wallet_nonce() {
+        let wallet = wallet(Some("nonce-123"), NonceClaim::Echo);
+
+        request(Some(HttpMethodForAuth::POST))
+            .resolve_response_uri_and_mode(&wallet)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_does_not_require_wallet_nonce() {
+        let wallet = wallet(Some("nonce-123"), NonceClaim::Omit);
+
+        request(None)
+            .resolve_response_uri_and_mode(&wallet)
+            .await
+            .unwrap();
+        request(Some(HttpMethodForAuth::GET))
+            .resolve_response_uri_and_mode(&wallet)
+            .await
+            .unwrap();
+
+        let received = wallet.server.received.lock().unwrap();
+        assert_eq!(received.len(), 2);
+        assert!(received
+            .iter()
+            .all(|r| r.method == Method::GET && r.form.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn post_without_nonce_does_not_require_wallet_nonce() {
+        let wallet = wallet(None, NonceClaim::Omit);
+
+        request(Some(HttpMethodForAuth::POST))
+            .resolve_response_uri_and_mode(&wallet)
+            .await
+            .unwrap();
+
+        let received = wallet.server.received.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].method, Method::POST);
+        assert!(received[0]
+            .form
+            .iter()
+            .all(|(key, _)| key != "wallet_nonce"));
+    }
+
+    #[tokio::test]
+    async fn post_url_encodes_wallet_nonce() {
+        let nonce = "a+b/c=d&wallet_nonce=e f";
+        let wallet = wallet(Some(nonce), NonceClaim::Echo);
+
+        request(Some(HttpMethodForAuth::POST))
+            .resolve_response_uri_and_mode(&wallet)
+            .await
+            .unwrap();
+
+        let received = wallet.server.received.lock().unwrap();
+        let keys: Vec<&str> = received[0].form.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["wallet_metadata", "wallet_nonce"]);
+        assert_eq!(received[0].form[1].1, nonce);
+        let metadata: Json = serde_json::from_str(&received[0].form[0].1).unwrap();
+        assert_eq!(
+            metadata,
+            serde_json::to_value(WalletMetadata::openid4vp_scheme_static()).unwrap()
+        );
     }
 }

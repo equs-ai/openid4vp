@@ -5,6 +5,21 @@ All notable changes to this fork are documented here.
 This is a fork of [spruceid/openid4vp](https://github.com/spruceid/openid4vp),
 diverged at `347814f`.
 
+## 0.1.2
+
+### Changed
+
+- The holder is stricter about `wallet_nonce` (OpenID4VP 1.0 §5.10.1). After fetching the Request Object by
+  `POST` with a `wallet_nonce`, it rejects the object with `invalid_request` when its `wallet_nonce` claim is
+  missing or differs from the nonce it sent; before, a missing claim passed. A `GET` fetch, a `POST` without a
+  nonce (`Wallet::generate_nonce` returned `None` or failed), and a Request Object passed by value need no
+  claim. A claim that is present is still passed to `Wallet::validate_nonce`, as before. No public API changes.
+
+### Fixed
+
+- `wallet_nonce` is URL-encoded in the `POST` form body to the `request_uri`, like `wallet_metadata`; it was
+  appended raw, which broke nonces containing `+`, `/`, `=` or `&`.
+
 ## 0.1.1
 
 ### Added
