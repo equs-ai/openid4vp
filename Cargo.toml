@@ -1,6 +1,6 @@
 [package]
 name = "equs-openid4vp"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "OpenID Connect for Verifiable Presentations"
@@ -44,7 +44,7 @@ rstest = "0.25.0"
 [dev-dependencies]
 serde_json = { version = "1.0", features = ["preserve_order"] }
 serde_path_to_error = "0.1.8"
-tokio = { version = "1.32.0", features = ["macros"] }
+tokio = { version = "1.32.0", features = ["macros", "rt"] }
 did-method-key = "0.3"
 
 
